@@ -4,11 +4,18 @@
 #      workflow's OIDC publisher (e.g. `github.com-org-org:  your-repo`).
 #   2. Tag the release commit (after `npm version <x.y.z>`) and push the tag.
 # The tag name MUST equal the package version in package.json (guarded below).
+# Runner prerequisite: npm CLI >= 11.5.1 on Node >= 22.14.0 (npm Trusted Publishing).
 name: Publish
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing v* tag to publish from (re-dispatch a tagged release, e.g. v0.2.4)'
+        required: true
+        type: string
 
 jobs:
   publish:
@@ -18,11 +25,33 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
+      - name: Ensure npm >= 11.5.1 (Trusted Publishing requirement)
+        run: |
+          npm install -g npm@11
+          node -v
+          npm -v
+      - name: Assert npm >= 11.5.1
+        run: |
+          NPM_VERSION=$(npm -v)
+          node - "$NPM_VERSION" 11.5.1 <<'EOF'
+          const [cur, min] = process.argv.slice(2);
+          const parse = (v) => v.split('.').map((n) => parseInt(n, 10));
+          const c = parse(cur), m = parse(min);
+          for (let i = 0; i < 3; i++) {
+            if ((c[i] || 0) > (m[i] || 0)) process.exit(0);
+            if ((c[i] || 0) < (m[i] || 0)) {
+              console.error(`npm ${cur} is below required ${min} (Trusted Publishing needs npm >= 11.5.1)`);
+              process.exit(1);
+            }
+          }
+          EOF
       - run: npm ci
       - name: Typecheck
         run: npm run typecheck
@@ -34,10 +63,15 @@ jobs:
         run: npm run check-pack
       - name: Verify tag matches package version
         run: |
+          REF_NAME="${{ inputs.tag || github.ref_name }}"
+          case "$REF_NAME" in
+            v*) ;;
+            *) echo "ref is not a v* tag: $REF_NAME" >&2; exit 1 ;;
+          esac
           PKG_VERSION=$(node -p "require('./package.json').version")
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          TAG_VERSION="${REF_NAME#v}"
           if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-            echo "tag v$TAG_VERSION does not match package.json version $PKG_VERSION" >&2
+            echo "tag $REF_NAME does not match package.json version $PKG_VERSION" >&2
             exit 1
           fi
       - name: Publish
