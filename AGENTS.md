@@ -107,6 +107,15 @@ npm pack --dry-run   # 发布前人工确认清单
 - **`createElement(ClassComp, props, children)` 类型报错时**：把 `children` 声明为可选即可（BoundaryProps）。
 - **NODE_AUTH_TOKEN 与 OIDC provenance 互斥**：publish.yml 不设 token，npm 走 OIDC。
 - **OIDC Trusted Publishing 必须在 npmjs.com 手动链接 trusted publisher，否则 `npm publish --provenance` 的 PUT 返 404**（真实事故：v0.2.0 tag 推送触发 publish.yml，provenance 签名成功但随后的 `PUT https://registry.npmjs.org/dsh-usage-panel` 报 `404 Not Found — 'is not in this registry'`）。前置条件（manual, once，写在 publish.yml 顶部注释里）：npmjs.com → 包页 → Settings/Publish access → 添加 Trusted Publisher（GitHub Actions，repo=`AlfredChaos/dsh-usage-panel`，workflow=`publish.yml`，environment 留空）。v0.1.0 当时是用 access token 手动发的，OIDC 链接从未真正配过 —— 所以 publish.yml 一直是「绿本地、红 CI」的隐式失效状态，直到 v0.2.0 首次走它才暴露。临时绕过：本地 `npm publish --access public`（**不带 `--provenance`**，provenance 溯源只能在 GitHub Actions 环境生成），但这是偏离 OIDC 架构的一次性手段，且 tarball 不带 provenance。根因修复只能去 npmjs.com 配 trusted publisher。
+  - **npm 版本是第二个必要条件**：publish.yml runner 长期是 setup-node 自带的 **npm 10.9.9**，而 Trusted Publishing 要求 **npm CLI ≥ 11.5.1 且 Node ≥ 22.14.0**。v0.2.3 / v0.2.4 的 `PUT 404` 同时有「未配置 Trusted Publisher」和「npm 版本过低」两个原因（不是只有 Trusted Publisher）。v0.2.4 修复：publish.yml 在 setup-node 后 `npm install -g npm@11`（不写 `npm@latest`，避免漂到 12）+ 显式断言 npm ≥ 11.5.1；同时新增 `workflow_dispatch`（`inputs.tag`）用于重发已打 tag 的版本。
+  - npmjs.com Trusted Publisher 配置字段：Organization or user=`AlfredChaos`，Repository=`dsh-usage-panel`，Workflow filename=`publish.yml`，Environment 留空，Allowed actions 勾 `npm publish`。**新建配置须在 2 天内完成首次成功发布，否则过期**。
+  - 重发已打 tag 的版本（不推新 tag）：`gh workflow run publish.yml -R AlfredChaos/dsh-usage-panel --ref main -f tag=v0.2.4`（脚本会校验 `v*` 前缀与 package.json 版本一致，已发布则幂等跳过）。
+
+### 6.5 含 legacy 日志语料的 revision 抖动（PR #5 验证记录）
+
+- **背景**：语料里存在 `migration-required` 的旧格式（legacy）日志时，`JsonlSessionPersistence.list()` 会把全语料哈希 `historicalCorpusRevision` 嵌进这些旧日志的 revision；任一语料变化都会让所有 legacy 会话 revision 变化，于是投影缓存把它们全部重读。
+- **实测**：N=110 原始语料，modify / delete / add 后分别重读 104 / 102 / 103 次；宿主把语料迁移为全 v4 后恢复精确增量（1 / 0 / 1）。
+- **结论**：属宿主的 revision 语义，不是插件 bug；unchanged 轮仍为 0 读。
 
 ## 7. 文档同步义务
 
