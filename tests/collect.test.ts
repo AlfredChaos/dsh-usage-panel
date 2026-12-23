@@ -1,6 +1,6 @@
-// Locks the per-pass collector: one listing per pass, logs re-read only when
-// their persistence revision moved, live sessions always observed, and
-// revisions never compared across persistence instances.
+// Locks the per-pass collector: revisions listed before sessions, logs re-read
+// only when their persistence revision moved, live sessions always observed,
+// and revisions never compared across persistence instances.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -22,6 +22,7 @@ function harness(initial: FakeSession[]) {
   let identity: unknown = Symbol('persistence')
   let listingAvailable = true
   let listingThrows = false
+  let afterListing: FakeSession[] | undefined
   const reads: string[] = []
   const collect = createSessionCollector({
     listSessions: async () =>
@@ -36,7 +37,10 @@ function harness(initial: FakeSession[]) {
     listRevisions: async (): Promise<RevisionListing | undefined> => {
       if (listingThrows) throw new Error('listing failed')
       if (!listingAvailable) return undefined
-      return { identity, revisions: new Map(sessions.filter((s) => s.persisted ?? true).map((s) => [s.id, s.revision])) }
+      const revisions = new Map(sessions.filter((s) => s.persisted ?? true).map((s) => [s.id, s.revision]))
+      if (afterListing) sessions = afterListing
+      afterListing = undefined
+      return { identity, revisions }
     },
     readSession: async (id: SessionId): Promise<SessionRead> => {
       reads.push(String(id))
@@ -61,6 +65,10 @@ function harness(initial: FakeSession[]) {
     listingFails: () => {
       listingThrows = true
     },
+    /** The corpus changes right after the next revision listing. */
+    changeAfterListing: (next: FakeSession[]) => {
+      afterListing = next
+    },
     take: () => reads.splice(0).sort(),
   }
 }
@@ -73,15 +81,13 @@ test('first pass reads every persisted log; an unchanged corpus reads none', asy
   ])
   const first = await h.collect()
   assert.deepEqual(h.take(), ['a', 'b', 'c'])
-  assert.equal(first.reads, 3)
   const second = await h.collect()
   assert.deepEqual(h.take(), [])
-  assert.equal(second.reads, 0)
   assert.deepEqual(
-    second.outcomes.map((o) => o.kind),
-    first.outcomes.map((o) => o.kind),
+    second.map((o) => o.kind),
+    first.map((o) => o.kind),
   )
-  const ok = second.outcomes.find((o) => o.kind === 'ok')
+  const ok = second.find((o) => o.kind === 'ok')
   assert.equal(ok?.kind === 'ok' && ok.read.title, 'title of a')
 })
 
@@ -148,14 +154,14 @@ test('corrupt logs are remembered by revision; transient failures are retried', 
   ])
   const first = await h.collect()
   assert.deepEqual(
-    first.outcomes.map((o) => o.kind),
+    first.map((o) => o.kind),
     ['failed', 'failed'],
   )
   h.take()
   const second = await h.collect()
   assert.deepEqual(h.take(), ['flaky'])
   assert.deepEqual(
-    second.outcomes.map((o) => o.kind),
+    second.map((o) => o.kind),
     ['failed', 'failed'],
   )
 })
@@ -171,7 +177,7 @@ test('unpersisted sessions are pending and never read; unfolded cells stay pendi
   assert.deepEqual(h.take(), [])
   for (const pass of [first, second]) {
     assert.deepEqual(
-      pass.outcomes.map((o) => o.kind),
+      pass.map((o) => o.kind),
       ['pending', 'pending'],
     )
   }
@@ -185,4 +191,17 @@ test('sessions that leave the listing are dropped from the memo', async () => {
   h.set([{ id: 'a', revision: '1' }])
   await h.collect()
   assert.deepEqual(h.take(), ['a', 'a'])
+})
+
+test('a session that goes live or is deleted between the two listings is not served from the memo', async () => {
+  const h = harness([
+    { id: 'woken', revision: '1' },
+    { id: 'gone', revision: '1' },
+  ])
+  await h.collect()
+  h.take()
+  h.changeAfterListing([{ id: 'woken', revision: '1', live: true }])
+  const pass = await h.collect()
+  assert.deepEqual(h.take(), ['woken'])
+  assert.equal(pass.length, 1)
 })

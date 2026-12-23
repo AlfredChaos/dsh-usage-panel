@@ -35,9 +35,4 @@ export type SessionOutcome = {
     record: SessionRecord | undefined;
     error: string;
 };
-export interface CollectPass {
-    outcomes: SessionOutcome[];
-    /** Sessions actually read this pass (the rest came from the memo). */
-    reads: number;
-}
-export declare function createSessionCollector(deps: CollectorDeps): () => Promise<CollectPass>;
+export declare function createSessionCollector(deps: CollectorDeps): () => Promise<SessionOutcome[]>;

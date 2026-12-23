@@ -2,11 +2,17 @@
 //
 // A full cold read of a session log is the expensive part of a scan, and on a
 // large corpus most logs never change between keep-warm passes. The collector
-// lists persistence once per pass, keeps each session's last read keyed by the
-// log's persistence revision, and reads again only the sessions whose revision
-// moved (plus live sessions, which have no stable revision and are cheap to
-// observe). Revisions are only comparable within one persistence instance, so
-// the memo is keyed by that instance's identity too.
+// keeps each session's last read keyed by the log's persistence revision, and
+// reads again only the sessions whose revision moved (plus live sessions, which
+// have no stable revision and are cheap to observe). Revisions are only
+// comparable within one persistence instance, so the memo is keyed by that
+// instance's identity too.
+//
+// Each pass takes the revision listing first and the session listing second.
+// A session that goes live or is deleted between the two shows up that way in
+// the session listing, so its memo is not reused. A cold log that changes
+// between them (opened, written and closed again) can be served from the
+// previous read for that one pass; the next pass sees the new revision.
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionRecord } from '@deepseek-ai/dsh-session-query'
 import type { UsagePanelState } from './projection.ts'
@@ -39,12 +45,6 @@ export type SessionOutcome =
   | { kind: 'pending'; record: SessionRecord }
   | { kind: 'failed'; record: SessionRecord | undefined; error: string }
 
-export interface CollectPass {
-  outcomes: SessionOutcome[]
-  /** Sessions actually read this pass (the rest came from the memo). */
-  reads: number
-}
-
 type Settled = { ok: true; read: SessionRead } | { ok: false; error: string }
 
 interface MemoEntry {
@@ -69,21 +69,20 @@ function outcomeOf(record: SessionRecord, settled: Settled): SessionOutcome {
   return { kind: 'ok', record, read: { ...read, value: read.value } }
 }
 
-export function createSessionCollector(deps: CollectorDeps): () => Promise<CollectPass> {
+export function createSessionCollector(deps: CollectorDeps): () => Promise<SessionOutcome[]> {
   let memo = new Map<string, MemoEntry>()
 
-  return async function collect(): Promise<CollectPass> {
-    const records = await deps.listSessions()
+  return async function collect(): Promise<SessionOutcome[]> {
     let listing: RevisionListing | undefined
     try {
       listing = await deps.listRevisions()
     } catch {
       listing = undefined // no revisions this pass: read everything, keep no memo
     }
+    const records = await deps.listSessions() // after the revisions, see above
 
     const next = new Map<string, MemoEntry>()
     const outcomes: SessionOutcome[] = []
-    let reads = 0
     for (const record of records) {
       const header = record && record.header
       if (!header) {
@@ -103,7 +102,6 @@ export function createSessionCollector(deps: CollectorDeps): () => Promise<Colle
         continue
       }
 
-      reads += 1
       let settled: Settled
       let remember = revision !== undefined
       try {
@@ -116,6 +114,6 @@ export function createSessionCollector(deps: CollectorDeps): () => Promise<Colle
       outcomes.push(outcomeOf(record, settled))
     }
     memo = next
-    return { outcomes, reads }
+    return outcomes
   }
 }
